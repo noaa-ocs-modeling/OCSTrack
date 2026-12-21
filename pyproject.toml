@@ -36,6 +36,7 @@ dev = [
     "pytest>=6.0",
     "pylint",
     "pytest-cov",
+    "h5py",
 ]
 gsw = [
     "gsw",

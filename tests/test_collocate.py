@@ -121,7 +121,7 @@ class TestCollocateInit:
         model = _make_mock_model_2d()
         wrong_obs = MagicMock()  # Not SatelliteData or ArgoData
 
-        with pytest.raises(TypeError, match="SatelliteData or ArgoData"):
+        with pytest.raises(TypeError, match="SatelliteData, IceSat2Data or ArgoData"):
             Collocate(
                 model_run=model,
                 observation=wrong_obs,
