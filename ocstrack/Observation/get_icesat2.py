@@ -23,6 +23,7 @@ import logging
 import os
 import shutil
 import tempfile
+import time
 import warnings
 from typing import List, Optional, Tuple
 
@@ -383,6 +384,7 @@ def get_icesat2(start_date: str, end_date: str, output_dir: str,
     print(f"ICESat-2 ATL10 v{version}: {len(names)} granule(s) over the box, "
           f"{start_date} to {end_date}", flush=True)
 
+    failed = []
     for i, name in enumerate(names, 1):
         stem = os.path.splitext(name)[0]
         out_nc = os.path.join(binned_dir, stem + '.nc')
@@ -392,11 +394,23 @@ def get_icesat2(start_date: str, end_date: str, output_dir: str,
         tmp = tempfile.mkdtemp(prefix='atl10_', dir=output_dir)
         print(f"  [{i}/{len(names)}] {name}: downloading ...", flush=True)
         try:
-            paths = earthaccess.download([found[name]], tmp)
-            h5 = next((p for p in map(str, paths) if p.endswith('.h5')), None)
+            h5 = None
+            for attempt in range(1, 4):
+                try:
+                    paths = earthaccess.download([found[name]], tmp)
+                    h5 = next((p for p in map(str, paths) if p.endswith('.h5')),
+                              None)
+                except Exception as exc:     # e.g. HTTP 502 from the archive
+                    _logger.warning("%s: download attempt %d failed: %s",
+                                    name, attempt, exc)
+                    h5 = None
+                if h5 is not None:
+                    break
+                time.sleep(10 * attempt)
             if h5 is None:
-                print(f"  [{i}/{len(names)}] {name}: download failed, will "
-                      f"retry on the next run")
+                failed.append(name)
+                print(f"  [{i}/{len(names)}] {name}: download failed 3 times, "
+                      f"skipped (retried on the next run)", flush=True)
                 continue
             ds = bin_atl10_granule(h5, lon_min, lon_max, lat_min, lat_max,
                                    bin_m=bin_m, max_quality=max_quality,
@@ -416,5 +430,11 @@ def get_icesat2(start_date: str, end_date: str, output_dir: str,
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
+    if failed:
+        print(f"ICESat-2 ATL10: {len(failed)} granule(s) could not be "
+              f"downloaded and are missing from the merged file; run again "
+              f"to retry them (finished granules are skipped):", flush=True)
+        for name in failed:
+            print(f"    {name}", flush=True)
     out = os.path.join(output_dir, f'icesat2_atl10_{start_date}_{end_date}.nc')
     return merge_binned(binned_dir, out, start_date, end_incl)
