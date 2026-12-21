@@ -23,6 +23,7 @@ import logging
 import os
 import shutil
 import tempfile
+import warnings
 from typing import List, Optional, Tuple
 
 import numpy as np
@@ -368,6 +369,10 @@ def get_icesat2(start_date: str, end_date: str, output_dir: str,
         raise ImportError("get_icesat2 needs earthaccess: "
                           "pip install \"ocstrack[icesat2]\"") from exc
 
+    # earthaccess's own calls to its deprecated DataGranule.size() warn once
+    # per granule; they are not ours to fix and would flood the log.
+    warnings.filterwarnings('ignore', category=FutureWarning,
+                            module=r'earthaccess(\..*)?')
     print("ICESat-2 ATL10: logging in to NASA Earthdata ...", flush=True)
     _skip_aws_region_check(earthaccess)
     auth = earthaccess.login()
