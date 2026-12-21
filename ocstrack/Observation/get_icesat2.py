@@ -387,7 +387,9 @@ def get_icesat2(start_date: str, end_date: str, output_dir: str,
     if keep_granules:
         os.makedirs(gran_dir, exist_ok=True)
 
-    hemi = 'ATL10-01' if lat_max > 0 else 'ATL10-02'
+    # granule prefixes of the hemispheres the box touches (01 north, 02 south)
+    hemis = tuple(p for p, touches in (('ATL10-01', lat_max > 0),
+                                       ('ATL10-02', lat_min < 0)) if touches)
     end_incl = str(np.datetime64(end_date) + np.timedelta64(1, 'D'))
     found = {}
     for box in _search_boxes(lon_min, lon_max, lat_min, lat_max):
@@ -398,7 +400,7 @@ def get_icesat2(start_date: str, end_date: str, output_dir: str,
                                          bounding_box=box):
             name = _granule_name(g)
             d = _granule_date(name)
-            if not name.startswith(hemi) or d is None:
+            if not name.startswith(hemis) or d is None:
                 continue
             if np.datetime64(start_date) <= d <= np.datetime64(end_date):
                 found[name] = g
