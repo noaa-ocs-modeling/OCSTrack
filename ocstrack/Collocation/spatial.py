@@ -58,20 +58,26 @@ def inverse_distance_weights(distances: np.ndarray,
     
     Notes
     -----
-    If a distance is exactly 0, its weight becomes 1 and all others 0.
+    If a distance in a row is exactly 0, that node's weight becomes 1 and
+    the row's other weights 0 (shared equally if several are 0); other rows
+    are unaffected. NaN distances (padding of a radius search) get NaN
+    weights and are left out of the normalisation.
     """
-    # Check for zero distances
+    distances = np.asarray(distances, dtype=float)
+    # Rows (observations) with a node at exactly the same location: that node
+    # gets weight 1 and the row's other nodes 0. Every other row is weighted
+    # by inverse distance as usual.
     is_zero = distances == 0
-    if np.any(is_zero):
-        # If a point is at the exact same location, its weight is 1, others are 0
-        # Create a zero-filled array and place 1s where distance was 0
-        weights = np.zeros_like(distances)
-        weights[is_zero] = 1.0
-        return weights
-    
-    # Original calculation for non-zero distances
-    weights = 1.0 / np.power(distances, power)
-    return weights / weights.sum(axis=1, keepdims=True)
+    zero_rows = is_zero.any(axis=1)
+
+    with np.errstate(divide='ignore', invalid='ignore'):
+        weights = 1.0 / np.power(distances, power)
+        weights = weights / np.nansum(weights, axis=1, keepdims=True)
+    if np.any(zero_rows):
+        weights[zero_rows] = is_zero[zero_rows] / is_zero[zero_rows].sum(
+            axis=1, keepdims=True)
+    return weights
+
 
 class GeocentricSpatialLocator:
     """

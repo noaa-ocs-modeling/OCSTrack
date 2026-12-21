@@ -132,11 +132,22 @@ class ArgoData:
 
         self.ds = self.ds.sortby('JULD')
 
-        # Find and remove duplicate times
-        _, unique_idx = np.unique(self.ds['JULD'], return_index=True)
+        # Remove duplicate profiles: the same time AND position (the same
+        # profile read from two files). Different floats reporting at the
+        # same time are kept.
+        juld = self.ds['JULD'].values
+        juld = (juld.astype('datetime64[ns]').astype('int64')
+                if np.issubdtype(juld.dtype, np.datetime64)
+                else np.asarray(juld, dtype=float))
+        lat = np.round(np.asarray(self.ds['LATITUDE'].values, dtype=float), 5)
+        lon = np.round(np.asarray(self.ds['LONGITUDE'].values, dtype=float), 5)
+        keys = np.rec.fromarrays([juld, lat, lon])
+        _, unique_idx = np.unique(keys, return_index=True)
+        unique_idx = np.sort(unique_idx)
         if len(unique_idx) < self.ds.sizes['N_PROF']:
             n_dupes = self.ds.sizes['N_PROF'] - len(unique_idx)
-            _logger.warning("Found and removed %d duplicate time profiles.", n_dupes)
+            _logger.warning("Found and removed %d duplicate profiles "
+                            "(same time and position).", n_dupes)
             self.ds = self.ds.isel(N_PROF=unique_idx)
 
 

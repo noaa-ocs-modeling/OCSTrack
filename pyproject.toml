@@ -36,6 +36,7 @@ dev = [
     "pytest>=6.0",
     "pylint",
     "pytest-cov",
+    "h5py",
 ]
 gsw = [
     "gsw",
@@ -44,10 +45,16 @@ geo = [
     "shapely",
     "geopandas",
 ]
+icesat2 = [
+    "earthaccess",
+    "h5py",
+]
 all = [
     "gsw",
     "shapely",
     "geopandas",
+    "earthaccess",
+    "h5py",
 ]
 
 [tool.setuptools_scm]

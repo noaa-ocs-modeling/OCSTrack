@@ -40,6 +40,7 @@ OCSTrack has two sets of optional extras:
 |---|---|---|
 | `gsw` | `gsw` | Accurate pressure-to-depth conversion for Argo 3D collocation. Without it, a simple linear approximation (`dbar × -1.0197`) is used instead. |
 | `geo` | `shapely`, `geopandas` | Required only if you use `crop_by_shape()` to mask satellite data with a polygon or shapefile. |
+| `icesat2` | `earthaccess`, `h5py` | Required only for `get_icesat2` (ICESat-2 ATL10 download). |
 | `all` | all of the above | Install everything at once. |
 
 ```bash
@@ -137,6 +138,30 @@ get_multi_sat_cci(
 ```
 
 **Advantages over CoastWatch:** Stable long-term archive; no SWH cap; includes `swh_with_8m_offset_correction`, `swh_quality_level`, `swh_uncertainty`, `bathymetry`, and `distance_to_coast`.
+
+## Sea-Ice Freeboard (ICESat-2 ATL10)
+
+Along-track total freeboard from NASA's ICESat-2 (ATL10 v007, NSIDC) can be collocated with model sea ice: SCHISM's ice module (`SCHISM` with `var: 'freeboard'`, from `iceTracer_1..3`) or CICE history files (`CICE`). The model freeboard is computed from the cell-mean ice and snow volumes divided by the concentration, with Icepack's densities.
+
+**Credentials required:** a free [NASA Earthdata Login](https://urs.earthdata.nasa.gov), stored in `~/.netrc` (e.g. by `earthaccess.login(strategy='interactive', persist=True)`). Install with `pip install "ocstrack[icesat2]"`.
+
+```python
+import numpy as np
+from ocstrack.Observation.get_icesat2 import get_icesat2
+from ocstrack.Observation.icesat2 import IceSat2Data
+from ocstrack.Model.model import CICE
+from ocstrack.Collocation.collocate import Collocate
+
+path = get_icesat2("2025-02-01", "2025-02-28", "./icesat2",
+                   lon_min=157, lon_max=220, lat_min=48, lat_max=77)
+obs = IceSat2Data(path)
+
+model = CICE("/path/to/run", {"var": "freeboard"},
+             np.datetime64("2025-02-01"), np.datetime64("2025-03-01"))
+ds = Collocate(model_run=model, observation=obs, n_nearest=4).run("collocated_fb.nc")
+```
+
+ATL10 only covers ice above 50 % concentration and at least 25 km from the coast.
 
 ## Quick Start
 
