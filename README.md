@@ -12,9 +12,10 @@
 
 ## Key Features
 
-- **Automated Data Fetching**: Downloads satellite altimetry data from two sources — CoastWatch (NOAA STAR) and ESA CCI Sea State (IFREMER) — and Argo float data from IFREMER.
-- **Model Support**: Natively handles outputs from SCHISM (and WWM), ADCIRC, SWAN, and WW3 models.
-- **Flexible Collocation**: Performs temporal and spatial collocation for both 2D surface tracks and 3D profiles.
+- **Automated Data Fetching**: Downloads satellite altimetry data from two sources — CoastWatch (NOAA STAR) and ESA CCI Sea State (IFREMER) — Argo float data from IFREMER, ICESat-2 ATL10 sea-ice freeboard from NSIDC (NASA Earthdata Login), and ocean glider data from ERDDAP glider servers (default: the U.S. IOOS Glider DAC).
+- **Model Support**: Natively handles outputs from SCHISM (and WWM, and its sea-ice module), UFS-SCHISM (old I/O), CICE, ADCIRC, SWAN, WW3, and ROMS models.
+- **Flexible Collocation**: Performs temporal and spatial collocation for 2D surface tracks (altimetry, sea-ice freeboard), 3D profiles (Argo), and 3D points (gliders: every depth bin at its own time, position and depth).
+- **Any Domain**: Longitudes in either convention, boxes across the dateline or the Greenwich meridian, both hemispheres.
 - **Efficient & Scalable**: Uses `xarray` and `dask` for efficient, out-of-core computations on large datasets.
 - **Customizable**: Object-oriented design makes it easy to extend support for new models or observational data types.
 
