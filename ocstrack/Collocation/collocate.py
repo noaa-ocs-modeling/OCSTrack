@@ -9,9 +9,11 @@ from tqdm import tqdm
 from ocstrack.Observation.satellite import SatelliteData
 from ocstrack.Observation.argofloat import ArgoData
 from ocstrack.Observation.icesat2 import IceSat2Data
+from ocstrack.Observation.glider import GliderData
 from ocstrack.Collocation.temporal import temporal_nearest, temporal_interpolated
 from ocstrack.Collocation.spatial import GeocentricSpatialLocator, inverse_distance_weights
-from ocstrack.Collocation.output import make_collocated_nc_2d, make_collocated_nc_3d
+from ocstrack.Collocation.output import (make_collocated_nc_2d, make_collocated_nc_3d,
+                                         make_collocated_nc_points)
 
 # Try to import gsw for accurate depth, but fall back if not installed
 try:
@@ -30,6 +32,40 @@ DEFAULT_OBS_VAR = 'swh'
 
 # Observation types collocated as 2D surface tracks.
 _SURFACE_OBS = (SatelliteData, IceSat2Data)
+
+# Model variable -> observation variable of point observations (gliders).
+_POINT_OBS_VAR = {'temperature': 'temperature', 'temp': 'temperature',
+                  'salinity': 'salinity', 'salt': 'salinity'}
+
+
+def _interp_at_depths(zcor: np.ndarray, values: np.ndarray,
+                      z: np.ndarray) -> np.ndarray:
+    """Model values at the heights z (one per point) from the model columns.
+
+    zcor, values : (n_points, k, n_layers) z coordinates (m, up) and values
+                   of each point's k nodes; NaN for dry/below-bottom layers.
+    z            : (n_points,) target heights (m, up; -depth).
+
+    Above the top layer the top value is used (the observation is in the
+    surface layer); below the model's bottom the result is NaN (the
+    observation is deeper than the model's water column there).
+    """
+    n, k, _ = zcor.shape
+    out = np.full((n, k), np.nan)
+    for i in range(n):
+        for j in range(k):
+            zz, vv = zcor[i, j], values[i, j]
+            ok = np.isfinite(zz) & np.isfinite(vv)
+            if not ok.any():
+                continue
+            zz, vv = zz[ok], vv[ok]
+            order = np.argsort(zz)
+            zz, vv = zz[order], vv[order]
+            if z[i] >= zz[-1]:
+                out[i, j] = vv[-1]
+            elif z[i] >= zz[0]:
+                out[i, j] = np.interp(z[i], zz, vv)
+    return out
 
 
 def _nan_weighted_mean(values: np.ndarray, weights: np.ndarray) -> np.ndarray:
@@ -100,7 +136,8 @@ class Collocate:
     """
     def __init__(self,
                  model_run: object,
-                 observation: Union[SatelliteData, IceSat2Data, ArgoData],
+                 observation: Union[SatelliteData, IceSat2Data, ArgoData,
+                                    GliderData],
                  dist_coast: Optional[xr.Dataset] = None,
                  n_nearest: Optional[int] = 4,
                  search_radius: Optional[float] = None,
@@ -114,9 +151,10 @@ class Collocate:
         ----------
         model_run : object
             Initialized Model object containing grid and file info.
-        observation : Union[SatelliteData, IceSat2Data, ArgoData]
+        observation : Union[SatelliteData, IceSat2Data, ArgoData, GliderData]
             Initialized Observation object (SatelliteData or IceSat2Data for
-            surface tracks, ArgoData for profiles).
+            surface tracks, ArgoData for profiles, GliderData for 3D points;
+            the last two with a model var_type of '3D_Profile').
         dist_coast : xarray.Dataset, optional
             Optional dataset containing distance-to-coast info.
         n_nearest : int, optional 
@@ -145,13 +183,13 @@ class Collocate:
         self.weight_power = weight_power
         self.temporal_interp = temporal_interp
 
-        if isinstance(self.obs, _SURFACE_OBS):
+        if isinstance(self.obs, _SURFACE_OBS + (GliderData,)):
             self.obs_time_coord = 'time'
         elif isinstance(self.obs, ArgoData):
             self.obs_time_coord = 'JULD'
         else:
             raise TypeError("Observation type must be SatelliteData, "
-                            "IceSat2Data or ArgoData")
+                            "IceSat2Data, ArgoData or GliderData")
 
         # Store the collocation type based on the model dict
         self.collocation_type = self.model.model_dict.get('var_type', '2D')
@@ -168,7 +206,8 @@ class Collocate:
             self.model.mesh_x, self.model.mesh_y, model_height=None
         )
 
-        if not _HAS_GSW and self.collocation_type == '3D_Profile':
+        if (not _HAS_GSW and self.collocation_type == '3D_Profile'
+                and isinstance(self.obs, ArgoData)):
             _logger.warning("`gsw` library not found."
                             " `pip install gsw` for accurate depth conversion."
                             " Falling back to simple approximation (dbar * -1.0197).")
@@ -272,9 +311,18 @@ class Collocate:
             _logger.info("Starting 2D/Surface collocation...")
             return self._run_surface_collocation(output_path)
 
+        if self.collocation_type == '3D_Profile' and isinstance(self.obs, GliderData):
+            if self.search_radius is not None:
+                _logger.warning("Radius search is not yet supported for 3D "
+                                "points, using n_nearest=4 instead.")
+                self.n_nearest = 4
+            _logger.info("Starting 3D point collocation...")
+            return self._run_point_collocation(output_path)
+
         if self.collocation_type == '3D_Profile':
             if not isinstance(self.obs, ArgoData):
-                raise TypeError("3D_Profile collocation requires ArgoData observation type.")
+                raise TypeError("3D_Profile collocation requires ArgoData or "
+                                "GliderData observation type.")
             if self.search_radius is not None:
                 _logger.warning("Radius search is not yet supported for 3D_Profile, "
                                 "using n_nearest=4 (default) instead.")
@@ -556,6 +604,131 @@ class Collocate:
 
         ds_out = make_collocated_nc_3d(final_results, max_levels)
 
+        if output_path:
+            ds_out.to_netcdf(output_path)
+        return ds_out
+
+    def _file_times(self, path: str) -> np.ndarray:
+        """Record times of a model file inside [start_date, end_date]."""
+        with xr.open_dataset(path) as ds:
+            name = 'time' if 'time' in ds else ('ocean_time' if 'ocean_time' in ds
+                                                else None)
+            if name is None:
+                return np.array([], dtype='datetime64[ns]')
+            t = np.asarray(ds[name].values)
+        if not np.issubdtype(t.dtype, np.datetime64):
+            return np.array([], dtype='datetime64[ns]')
+        start = getattr(self.model, 'start_date', None)
+        end = getattr(self.model, 'end_date', None)
+        if start is not None:
+            t = t[t >= np.datetime64(start)]
+        if end is not None:
+            t = t[t <= np.datetime64(end)]
+        return t
+
+    def _load_3d_nodes(self, path: str, nodes: np.ndarray):
+        """(dataset, node indices into its 'node' dimension): only the
+        needed nodes when the model class can subset, else every node."""
+        import inspect
+        loader = self.model.load_3d_file_pair
+        if 'node_subset' in inspect.signature(loader).parameters:
+            subset = np.unique(nodes)
+            return (loader(path, node_subset=subset),
+                    np.searchsorted(subset, nodes))
+        return loader(path), nodes
+
+    def _run_point_collocation(self, output_path: Optional[str] = None) -> xr.Dataset:
+        """
+        Collocate 3D point observations (GliderData: depth bins with their
+        own time, position and depth) with a 3D model variable.
+
+        For each model file: the points in its time window (nearest model
+        time, or linear interpolation between the two neighbouring times),
+        their k nearest nodes, each node's model column interpolated to the
+        point's depth (top value above the top layer, NaN below the model's
+        bottom), then the inverse-distance weighted mean over the valid
+        nodes.
+        """
+        main_var = self.model.model_dict['var']
+        zcor_var = self.model.model_dict.get('zcor_var', 'zcor')
+        obs_var = _POINT_OBS_VAR.get(main_var)
+        if obs_var is None:
+            raise ValueError(f"No glider variable for model var '{main_var}'. "
+                             f"Supported: {sorted(_POINT_OBS_VAR)}")
+        if obs_var not in self.obs.ds:
+            raise ValueError(f"The glider data have no '{obs_var}'.")
+        var_out = _VAR_SEMANTIC_MAP.get(main_var, main_var)
+        obs_ds = self.obs.ds.isel(time=np.isfinite(self.obs.ds[obs_var].values))
+
+        extra = [v for v in obs_ds.data_vars
+                 if v not in ('lat', 'lon', 'depth', obs_var)
+                 and obs_ds[v].dims == ('time',)]
+        res = {k: [] for k in ('time', 'lat', 'lon', 'depth', 'obs', 'model',
+                               'time_deltas', 'dist_deltas', 'node_idx')}
+        res.update({f'obs_{v}': [] for v in extra})
+
+        for path in tqdm(self.model.files, desc="Collocating 3D points"):
+            m_times = self._file_times(path)
+            if m_times.size == 0:
+                continue
+            if self.temporal_interp and m_times.size >= 2:
+                sub, ib, ia, wts, tdel = temporal_interpolated(
+                    obs_ds, m_times, self.time_buffer, 'time')
+            else:
+                sub, idx, tdel = temporal_nearest(obs_ds, m_times,
+                                                  self.time_buffer, 'time')
+                ib = ia = idx
+                wts = np.zeros(idx.size)
+            n = sub['time'].size
+            if n == 0:
+                continue
+            lons = sub['lon'].values
+            lats = sub['lat'].values
+            dists, nodes = self.locator.query_nearest(
+                lons, lats, np.zeros_like(lons), k=self.n_nearest)
+            try:
+                m_data, local = self._load_3d_nodes(path, nodes)
+            except (OSError, KeyError, ValueError) as exc:
+                _logger.warning("Skipping %s: %s", path, exc)
+                continue
+
+            def cube(name):
+                da = m_data[name]
+                lay = next((d for d in da.dims if d not in ('time', 'node')), None)
+                order = ('time', 'node') + ((lay,) if lay else ())
+                a = np.asarray(da.transpose(*order).values, dtype=float)
+                return a if lay else a[..., None]
+
+            v_all, z_all = cube(main_var), cube(zcor_var)
+            m_data.close()
+            z_target = -np.asarray(sub['depth'].values, dtype=float)
+            vb = _interp_at_depths(z_all[ib[:, None], local], v_all[ib[:, None], local],
+                                   z_target)
+            if self.temporal_interp:
+                va = _interp_at_depths(z_all[ia[:, None], local],
+                                       v_all[ia[:, None], local], z_target)
+                w = np.asarray(wts, dtype=float)[:, None]
+                vals = vb * (1 - w) + va * w
+            else:
+                vals = vb
+            weights = inverse_distance_weights(dists, self.weight_power)
+
+            res['time'].append(sub['time'].values)
+            res['lat'].append(lats)
+            res['lon'].append(lons)
+            res['depth'].append(sub['depth'].values)
+            res['obs'].append(sub[obs_var].values)
+            res['model'].append(_nan_weighted_mean(vals, weights))
+            res['time_deltas'].append(tdel)
+            res['dist_deltas'].append(dists)
+            res['node_idx'].append(nodes)
+            for v in extra:
+                res[f'obs_{v}'].append(sub[v].values)
+
+        if not res['time']:
+            _logger.warning("No collocated 3D point found. Returning empty dataset.")
+            return xr.Dataset()
+        ds_out = make_collocated_nc_points(res, obs_var, var_out)
         if output_path:
             ds_out.to_netcdf(output_path)
         return ds_out

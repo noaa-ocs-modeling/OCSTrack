@@ -163,6 +163,28 @@ ds = Collocate(model_run=model, observation=obs, n_nearest=4).run("collocated_fb
 
 ATL10 only covers ice above 50 % concentration and at least 25 km from the coast.
 
+## Ocean Gliders (IOOS Glider DAC)
+
+Glider temperature and salinity from an ERDDAP glider server (default: the U.S. IOOS Glider DAC) can be collocated with 3D model output. A glider measures along a sawtooth path, so each dive or climb is reduced to depth bins that keep their own time, position and depth, and every bin is compared with the model at that time, position and depth (not as a vertical profile at one place). No credentials are needed.
+
+```python
+import numpy as np
+from ocstrack.Observation.get_gliders import get_gliders
+from ocstrack.Observation.glider import GliderData
+from ocstrack.Model.model import SCHISM
+from ocstrack.Collocation.collocate import Collocate
+
+path = get_gliders("2025-02-01", "2025-02-28", "./gliders",
+                   lon_min=-160, lon_max=-140, lat_min=50, lat_max=62)
+obs = GliderData(path)
+model = SCHISM("/path/to/run",
+               {"startswith": "temperature_", "var": "temperature",
+                "var_type": "3D_Profile", "zcor_var": "zCoordinates",
+                "zcor_startswith": "zCoordinates_"},
+               np.datetime64("2025-02-01"), np.datetime64("2025-03-01"))
+ds = Collocate(model_run=model, observation=obs, n_nearest=3).run("collocated_glider_temp.nc")
+```
+
 ## Quick Start
 
 Here is a minimal example of how to collocate satellite altimetry data with a WW3 model run.

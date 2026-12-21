@@ -23,6 +23,8 @@ import logging
 import os
 import shutil
 import tempfile
+import time
+import warnings
 from typing import List, Optional, Tuple
 
 import numpy as np
@@ -42,35 +44,8 @@ _INVALID = 1e30          # ATL10 fill value is 3.4028235e+38 (float32 max)
 # Domain box (longitudes in either convention, crossing the dateline or not)
 # ---------------------------------------------------------------------------
 
-def _in_box(lon: np.ndarray, lat: np.ndarray, lon_min: float, lon_max: float,
-            lat_min: float, lat_max: float) -> np.ndarray:
-    """Points inside the box. lon_min/lon_max may be 0-360 (e.g. 157..220,
-    across the dateline) or -180-180; the points' longitudes may be either."""
-    lo, hi = lon_min % 360.0, lon_max % 360.0
-    x = np.asarray(lon, dtype=float) % 360.0
-    if np.isclose(lon_max - lon_min, 360.0) or lon_max - lon_min > 360.0:
-        in_lon = np.ones_like(x, dtype=bool)
-    elif lo <= hi:
-        in_lon = (x >= lo) & (x <= hi)
-    else:                                   # box crosses 0 / 360
-        in_lon = (x >= lo) | (x <= hi)
-    return in_lon & (lat >= lat_min) & (lat <= lat_max)
-
-
-def _search_boxes(lon_min: float, lon_max: float, lat_min: float,
-                  lat_max: float) -> List[Tuple[float, float, float, float]]:
-    """(west, south, east, north) boxes in -180..180 for the CMR search; a box
-    crossing the dateline is split in two."""
-    def wrap(v):
-        return ((v + 180.0) % 360.0) - 180.0
-    if lon_max - lon_min >= 360.0:
-        return [(-180.0, lat_min, 180.0, lat_max)]
-    west, east = wrap(lon_min), wrap(lon_max)
-    if east == -180.0 and lon_max > lon_min:
-        east = 180.0
-    if west <= east:
-        return [(west, lat_min, east, lat_max)]
-    return [(west, lat_min, 180.0, lat_max), (-180.0, lat_min, east, lat_max)]
+from ocstrack.utils import in_lon_lat_box as _in_box          # noqa: E402
+from ocstrack.utils import lon_search_boxes as _search_boxes    # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -97,6 +72,29 @@ def _valid(a: Optional[np.ndarray]) -> Optional[np.ndarray]:
     a = a.copy()
     a[~np.isfinite(a) | (np.abs(a) > _INVALID)] = np.nan
     return a
+
+
+def _concentration(hts) -> Optional[np.ndarray]:
+    """Sea-ice concentration (0-1) of each segment from the heights group:
+    AMSR2 where it has a value, else SSMI.
+
+    In real ATL10 v007 files ice_conc_amsr2 can be 0 for every segment (AMSR2
+    not used; 0, not the fill value) and ice_conc_ssmi is in percent although
+    its units attribute says '1'. ATL10 only holds ice above 50 %
+    concentration, so a 0 is treated as missing and values above 1 as
+    percent."""
+    def clean(name):
+        a = _valid(_read(hts, name)) if name in hts else None
+        if a is None:
+            return None
+        a = np.where(a > 1.0001, a / 100.0, a)
+        return np.where(a > 0, a, np.nan)
+    amsr2, ssmi = clean('ice_conc_amsr2'), clean('ice_conc_ssmi')
+    if amsr2 is None:
+        return ssmi
+    if ssmi is None:
+        return amsr2
+    return np.where(np.isfinite(amsr2), amsr2, ssmi)
 
 
 def bin_atl10_granule(path: str, lon_min: float, lon_max: float,
@@ -152,8 +150,7 @@ def bin_atl10_granule(path: str, lon_min: float, lon_max: float,
             hts = fs['heights'] if 'heights' in fs else {}
             seg_len = _valid(_read(hts, 'height_segment_length_seg')) \
                 if 'height_segment_length_seg' in hts else None
-            conc = _valid(_read(hts, 'ice_conc_amsr2')) \
-                if 'ice_conc_amsr2' in hts else None
+            conc = _concentration(hts)
 
             keep = (np.isfinite(fb) & (q >= 1) & (q <= max_quality)
                     & _in_box(lon, lat, lon_min, lon_max, lat_min, lat_max))
@@ -162,9 +159,16 @@ def bin_atl10_granule(path: str, lon_min: float, lon_max: float,
             w = seg_len[keep] if seg_len is not None else np.ones(keep.sum())
             w = np.where(np.isfinite(w) & (w > 0), w, 1.0)
             fbk = fb[keep]
-            bins, inv = np.unique(np.floor(dist[keep] / bin_m).astype(np.int64),
+            dk = dist[keep]
+            bins, inv = np.unique(np.floor(dk / bin_m).astype(np.int64),
                                   return_inverse=True)
             nb = bins.size
+            # along-track extent of each bin (first to last segment); the
+            # segment lengths overlap, so their sum is not a distance
+            d_max = np.full(nb, -np.inf)
+            d_min = np.full(nb, np.inf)
+            np.maximum.at(d_max, inv, dk)
+            np.minimum.at(d_min, inv, dk)
 
             def wmean(v, weights=w):
                 """weighted mean per bin, ignoring NaN"""
@@ -194,7 +198,7 @@ def bin_atl10_granule(path: str, lon_min: float, lon_max: float,
                 'ice_conc': wmean(conc[keep]) if conc is not None
                 else np.full(nb, np.nan),
                 'n_segments': n,
-                'bin_length': np.bincount(inv, weights=w, minlength=nb),
+                'bin_extent': d_max - d_min,
                 'beam': np.full(nb, ib, dtype=np.int8),
                 'strong_beam': np.full(nb, is_strong, dtype=np.int8),
             }
@@ -216,9 +220,10 @@ def bin_atl10_granule(path: str, lon_min: float, lon_max: float,
     ds['freeboard_std'].attrs = {'long_name': 'standard deviation of the '
                                  'segment freeboards in the bin', 'units': 'm'}
     ds['freeboard_unc'].attrs = {'long_name': 'mean ATL10 beam_fb_unc', 'units': 'm'}
-    ds['ice_conc'].attrs = {'long_name': 'mean ATL10 AMSR2 sea ice concentration'}
-    ds['bin_length'].attrs = {'long_name': 'summed length of the bin\'s '
-                              'segments', 'units': 'm'}
+    ds['ice_conc'].attrs = {'long_name': 'mean ATL10 sea ice concentration '
+                            '(AMSR2 where available, else SSMI)', 'units': '1'}
+    ds['bin_extent'].attrs = {'long_name': 'along-track distance from the '
+                              'bin\'s first to its last segment', 'units': 'm'}
     ds['beam'].attrs = {'long_name': 'beam index',
                         'flag_meanings': ' '.join(BEAMS),
                         'flag_values': np.arange(6, dtype=np.int8)}
@@ -233,6 +238,22 @@ def bin_atl10_granule(path: str, lon_min: float, lon_max: float,
 # ---------------------------------------------------------------------------
 # Download loop
 # ---------------------------------------------------------------------------
+
+def _skip_aws_region_check(earthaccess) -> None:
+    """Do not let earthaccess probe the AWS instance-metadata address.
+
+    earthaccess.login() checks whether it runs inside AWS us-west-2 by
+    connecting to 169.254.169.254. On HPC systems whose firewall silently
+    drops that connection (e.g. NOAA Gaea) the probe never returns and the
+    login hangs. Outside AWS the answer is always "no", so the check is
+    replaced by False; set OCSTRACK_EARTHACCESS_AWS_CHECK=1 to keep it (when
+    running inside AWS, for direct S3 access)."""
+    if os.environ.get('OCSTRACK_EARTHACCESS_AWS_CHECK'):
+        return
+    store = getattr(getattr(earthaccess, 'store', None), 'Store', None)
+    if store is not None and hasattr(store, '_running_in_us_west_2'):
+        store._running_in_us_west_2 = lambda self: False
+
 
 def _granule_name(g) -> str:
     try:
@@ -322,6 +343,12 @@ def get_icesat2(start_date: str, end_date: str, output_dir: str,
         raise ImportError("get_icesat2 needs earthaccess: "
                           "pip install \"ocstrack[icesat2]\"") from exc
 
+    # earthaccess's own calls to its deprecated DataGranule.size() warn once
+    # per granule; they are not ours to fix and would flood the log.
+    warnings.filterwarnings('ignore', category=FutureWarning,
+                            module=r'earthaccess(\..*)?')
+    print("ICESat-2 ATL10: logging in to NASA Earthdata ...", flush=True)
+    _skip_aws_region_check(earthaccess)
     auth = earthaccess.login()
     if not getattr(auth, 'authenticated', False):
         raise RuntimeError("Earthdata Login failed: put the credentials in "
@@ -334,16 +361,20 @@ def get_icesat2(start_date: str, end_date: str, output_dir: str,
     if keep_granules:
         os.makedirs(gran_dir, exist_ok=True)
 
-    hemi = 'ATL10-01' if lat_max > 0 else 'ATL10-02'
+    # granule prefixes of the hemispheres the box touches (01 north, 02 south)
+    hemis = tuple(p for p, touches in (('ATL10-01', lat_max > 0),
+                                       ('ATL10-02', lat_min < 0)) if touches)
     end_incl = str(np.datetime64(end_date) + np.timedelta64(1, 'D'))
     found = {}
     for box in _search_boxes(lon_min, lon_max, lat_min, lat_max):
+        print(f"ICESat-2 ATL10: searching {start_date} to {end_date} in "
+              f"(W, S, E, N) = {box} ...", flush=True)
         for g in earthaccess.search_data(short_name='ATL10', version=version,
                                          temporal=(start_date, end_incl),
                                          bounding_box=box):
             name = _granule_name(g)
             d = _granule_date(name)
-            if not name.startswith(hemi) or d is None:
+            if not name.startswith(hemis) or d is None:
                 continue
             if np.datetime64(start_date) <= d <= np.datetime64(end_date):
                 found[name] = g
@@ -351,8 +382,9 @@ def get_icesat2(start_date: str, end_date: str, output_dir: str,
     _logger.info("ATL10: %d granule(s) over the box, %s to %s.",
                  len(names), start_date, end_date)
     print(f"ICESat-2 ATL10 v{version}: {len(names)} granule(s) over the box, "
-          f"{start_date} to {end_date}")
+          f"{start_date} to {end_date}", flush=True)
 
+    failed = []
     for i, name in enumerate(names, 1):
         stem = os.path.splitext(name)[0]
         out_nc = os.path.join(binned_dir, stem + '.nc')
@@ -360,12 +392,25 @@ def get_icesat2(start_date: str, end_date: str, output_dir: str,
         if os.path.exists(out_nc) or os.path.exists(empty):
             continue
         tmp = tempfile.mkdtemp(prefix='atl10_', dir=output_dir)
+        print(f"  [{i}/{len(names)}] {name}: downloading ...", flush=True)
         try:
-            paths = earthaccess.download([found[name]], tmp)
-            h5 = next((p for p in map(str, paths) if p.endswith('.h5')), None)
+            h5 = None
+            for attempt in range(1, 4):
+                try:
+                    paths = earthaccess.download([found[name]], tmp)
+                    h5 = next((p for p in map(str, paths) if p.endswith('.h5')),
+                              None)
+                except Exception as exc:     # e.g. HTTP 502 from the archive
+                    _logger.warning("%s: download attempt %d failed: %s",
+                                    name, attempt, exc)
+                    h5 = None
+                if h5 is not None:
+                    break
+                time.sleep(10 * attempt)
             if h5 is None:
-                print(f"  [{i}/{len(names)}] {name}: download failed, will "
-                      f"retry on the next run")
+                failed.append(name)
+                print(f"  [{i}/{len(names)}] {name}: download failed 3 times, "
+                      f"skipped (retried on the next run)", flush=True)
                 continue
             ds = bin_atl10_granule(h5, lon_min, lon_max, lat_min, lat_max,
                                    bin_m=bin_m, max_quality=max_quality,
@@ -373,15 +418,23 @@ def get_icesat2(start_date: str, end_date: str, output_dir: str,
                                    min_segments=min_segments)
             if ds is None:
                 open(empty, 'w').close()
-                print(f"  [{i}/{len(names)}] {name}: no valid freeboard in the box")
+                print(f"  [{i}/{len(names)}] {name}: no valid freeboard in the box",
+                      flush=True)
             else:
                 ds.to_netcdf(out_nc + '.tmp')
                 os.replace(out_nc + '.tmp', out_nc)
-                print(f"  [{i}/{len(names)}] {name}: {ds.sizes['time']} bins")
+                print(f"  [{i}/{len(names)}] {name}: {ds.sizes['time']} bins",
+                      flush=True)
             if keep_granules:
                 shutil.move(h5, os.path.join(gran_dir, os.path.basename(h5)))
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
+    if failed:
+        print(f"ICESat-2 ATL10: {len(failed)} granule(s) could not be "
+              f"downloaded and are missing from the merged file; run again "
+              f"to retry them (finished granules are skipped):", flush=True)
+        for name in failed:
+            print(f"    {name}", flush=True)
     out = os.path.join(output_dir, f'icesat2_atl10_{start_date}_{end_date}.nc')
     return merge_binned(binned_dir, out, start_date, end_incl)

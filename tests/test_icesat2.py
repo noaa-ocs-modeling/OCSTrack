@@ -55,7 +55,9 @@ def _write_atl10(path, sc_orient=0, n=400, lat0=70.0, lon0=-170.0,
             g['seg_dist_x'] = dist
             hts = g.create_group('heights')
             hts['height_segment_length_seg'] = np.full(n, 20.0, dtype=np.float32)
-            hts['ice_conc_amsr2'] = np.full(n, 0.95, dtype=np.float32)
+            # as in real v007 granules: AMSR2 all 0, SSMI in percent
+            hts['ice_conc_amsr2'] = np.zeros(n, dtype=np.float32)
+            hts['ice_conc_ssmi'] = np.full(n, 95.0, dtype=np.float32)
     return path
 
 
@@ -88,6 +90,20 @@ class TestBox:
         assert _latest_revisions(names) == [names[1], names[2]]
 
 
+def test_skip_aws_region_check(monkeypatch):
+    import types
+    from ocstrack.Observation.get_icesat2 import _skip_aws_region_check
+
+    class Store:
+        def _running_in_us_west_2(self):
+            raise AssertionError("the AWS probe must not run")
+
+    fake = types.SimpleNamespace(store=types.SimpleNamespace(Store=Store))
+    monkeypatch.delenv('OCSTRACK_EARTHACCESS_AWS_CHECK', raising=False)
+    _skip_aws_region_check(fake)
+    assert Store()._running_in_us_west_2() is False
+
+
 class TestBinning:
     def test_bins_and_values(self, atl10_file):
         ds = bin_atl10_granule(atl10_file, 157, 220, 48, 77, bin_m=1000.0,
@@ -103,6 +119,9 @@ class TestBinning:
         assert int(left.n_segments.sum()) == 400 - 40
         np.testing.assert_allclose(left.freeboard_std, 0.0, atol=1e-6)
         np.testing.assert_allclose(left.ice_conc, 0.95, rtol=1e-5)
+        # 40 segments 25 m apart per 1 km bin, every 10th dropped: the
+        # first kept is the 2nd (25 m) and the last the 40th (975 m)
+        np.testing.assert_allclose(left.bin_extent, 950.0)
 
     def test_strong_beams_follow_orientation(self, tmp_path):
         back = bin_atl10_granule(_write_atl10(str(tmp_path / 'b.h5'), sc_orient=0),

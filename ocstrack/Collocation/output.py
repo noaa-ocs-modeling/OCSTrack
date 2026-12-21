@@ -242,3 +242,62 @@ def make_collocated_nc_3d(results: dict, max_levels: int) -> xr.Dataset:
         }
     )
     return ds
+
+
+def make_collocated_nc_points(results: dict, obs_var_name: str,
+                              model_var_name: str) -> xr.Dataset:
+    """
+    Format 3D point collocations (e.g. glider depth bins) as a Dataset.
+
+    Parameters
+    ----------
+    results : dict
+        Lists per model file of: 'time', 'lat', 'lon', 'depth', 'obs',
+        'model', 'time_deltas' (1D), 'dist_deltas', 'node_idx' (n x k), and
+        extra 1D observation variables under 'obs_<name>'.
+    obs_var_name : str
+        Observed variable (e.g. 'temperature').
+    model_var_name : str
+        Semantic model variable name (e.g. 'temperature').
+
+    Returns
+    -------
+    xarray.Dataset
+        Dimension 'time' (one row per point) and 'nearest_nodes'; variables
+        lat, lon, depth (m, positive down), obs_<var>, model_<var> (inverse
+        distance weighted over the valid nodes), bias (model - obs),
+        time_deltas (s), dist_deltas (m), node_idx and the extra variables.
+    """
+    if not results.get('time'):
+        _logger.warning("No collocated 3D point found. Returning empty dataset.")
+        return xr.Dataset()
+    cat = {k: (np.vstack(v) if k in ('dist_deltas', 'node_idx') else np.concatenate(v))
+           for k, v in results.items() if v}
+    order = np.argsort(cat['time'], kind='stable')
+    cat = {k: v[order] for k, v in cat.items()}
+    obs_key, mod_key = f"obs_{obs_var_name}", f"model_{model_var_name}"
+    data = {
+        'lat': (['time'], cat['lat']),
+        'lon': (['time'], cat['lon']),
+        'depth': (['time'], cat['depth']),
+        obs_key: (['time'], cat['obs']),
+        mod_key: (['time'], cat['model']),
+        'bias': (['time'], cat['model'] - cat['obs']),
+        'time_deltas': (['time'], cat['time_deltas']),
+        'dist_deltas': (['time', 'nearest_nodes'], cat['dist_deltas']),
+        'node_idx': (['time', 'nearest_nodes'], cat['node_idx']),
+    }
+    for k, v in cat.items():
+        if k.startswith('obs_') and k not in data:
+            data[k] = (['time'], v)
+    ds = xr.Dataset(
+        data,
+        coords={'time': cat['time'],
+                'nearest_nodes': np.arange(cat['node_idx'].shape[1])},
+        attrs={'Conventions': 'CF-1.7',
+               'title': '3D point observations vs model',
+               'description': f'Collocation of {obs_var_name} vs {model_var_name} '
+                              f'at each point\'s own time, position and depth'})
+    ds['depth'].attrs = {'units': 'm', 'positive': 'down'}
+    ds['bias'].attrs = {'long_name': f'{mod_key} - {obs_key}'}
+    return ds

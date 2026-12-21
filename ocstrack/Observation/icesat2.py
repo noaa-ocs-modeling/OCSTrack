@@ -18,7 +18,8 @@ class IceSat2Data:
     Variables (dimension 'time', one row per along-track bin):
     ``freeboard`` [m] (mean total freeboard of the bin's segments, weighted
     by segment length), ``freeboard_std``, ``freeboard_unc``,
-    ``n_segments``, ``bin_length`` [m], ``ice_conc`` (AMSR2, from ATL10),
+    ``n_segments``, ``bin_extent`` [m] (first to last segment along track),
+    ``ice_conc`` (0-1, from ATL10: AMSR2 where available, else SSMI),
     ``beam`` (0-5 = gt1l, gt1r, gt2l, gt2r, gt3l, gt3r), ``strong_beam``,
     ``rgt``, ``cycle``; coordinates ``time``, ``lat``, ``lon``.
 
