@@ -275,7 +275,8 @@ class SCHISM:
                 var = var.isel(nSCHISM_vgrid_layers=-1)
         return var
 
-    def load_3d_file_pair(self, f_main_path: str) -> xr.Dataset:
+    def load_3d_file_pair(self, f_main_path: str,
+                          node_subset: Optional[np.ndarray] = None) -> xr.Dataset:
         """
         Loads a single 3D variable file and its matching z-coordinate file.
 
@@ -285,6 +286,9 @@ class SCHISM:
         ----------
         f_main_path : str
             The full path to the main variable file (e.g., "temperature_84.nc").
+        node_subset : np.ndarray, optional
+            Node indices to load (in this order); None loads every node. The
+            'node' dimension of the result then follows node_subset.
 
         Returns
         -------
@@ -327,9 +331,11 @@ class SCHISM:
             if rename_map:
                 ds_merged = ds_merged.rename(rename_map)
 
-            # Slice by time *before* loading
+            # Slice by time (and nodes) *before* loading
             time_slice = slice(self.start_date, self.end_date)
             ds_sliced = ds_merged.sel(time=time_slice)
+            if node_subset is not None:
+                ds_sliced = ds_sliced.isel(node=np.asarray(node_subset, dtype=int))
 
             ds_sliced.load()
             ds_main.close()
@@ -1590,10 +1596,12 @@ class UFS_SCHISM:
 
         return da
 
-    def load_3d_file_pair(self, path: str) -> xr.Dataset:
+    def load_3d_file_pair(self, path: str,
+                          node_subset: Optional[np.ndarray] = None) -> xr.Dataset:
         """
         Load a 3-D variable and its z-coordinate from the **same**
-        ``schout_N.nc`` file.
+        ``schout_N.nc`` file (only the nodes of node_subset, in that order,
+        when given).
 
         This mirrors the interface of ``SCHISM.load_3d_file_pair`` so
         that the ``Collocate`` engine can use either class without
@@ -1645,6 +1653,11 @@ class UFS_SCHISM:
 
                 time_slice = slice(self.start_date, self.end_date)
                 ds_out = ds[[main_var, zcor_var]].sel(time=time_slice)
+                if node_subset is not None:
+                    node_dim = ('nSCHISM_hgrid_node' if 'nSCHISM_hgrid_node'
+                                in ds_out.dims else 'node')
+                    ds_out = ds_out.isel({node_dim: np.asarray(node_subset,
+                                                               dtype=int)})
                 ds_out = ds_out.load()
 
             # Mask fill values in both variables

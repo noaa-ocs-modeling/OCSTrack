@@ -22,6 +22,12 @@ The `IceSat2Data` class reads the binned ATL10 freeboard files written by `get_i
 
 ::: ocstrack.Observation.icesat2.IceSat2Data
 
+### Ocean Gliders
+
+The `GliderData` class reads the files written by `get_gliders`: depth bins of each glider dive or climb, every bin with its own time, position and depth. The collocation engine treats them as 3D points (model `var_type: '3D_Profile'`): each bin is compared with the model at its own time, position and depth.
+
+::: ocstrack.Observation.glider.GliderData
+
 ---
 
 ## Data Acquisition
@@ -90,6 +96,14 @@ Along-track per-pass files from the ESA Climate Change Initiative Sea State proj
 ::: ocstrack.Observation.get_icesat2.get_icesat2
 
 ::: ocstrack.Observation.get_icesat2.bin_atl10_granule
+
+### Ocean Gliders (IOOS Glider DAC ERDDAP)
+
+`get_gliders` searches an ERDDAP glider server (default: the U.S. IOOS Glider DAC, https://gliders.ioos.us/erddap) for the deployments overlapping a box and period, prefers each deployment's delayed-mode (`-delayed`) dataset, downloads it month by month, applies the quality flags (`<var>_qc` or `qartod_<var>_primary_flag`) and averages each dive or climb into depth bins that keep their own mean time, position and depth. No login is needed. Resume-safe; the bins are merged into one file for `GliderData`.
+
+::: ocstrack.Observation.get_gliders.get_gliders
+
+::: ocstrack.Observation.get_gliders.bin_glider_samples
 
 ## Data URLs
 

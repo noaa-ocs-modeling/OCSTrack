@@ -43,35 +43,8 @@ _INVALID = 1e30          # ATL10 fill value is 3.4028235e+38 (float32 max)
 # Domain box (longitudes in either convention, crossing the dateline or not)
 # ---------------------------------------------------------------------------
 
-def _in_box(lon: np.ndarray, lat: np.ndarray, lon_min: float, lon_max: float,
-            lat_min: float, lat_max: float) -> np.ndarray:
-    """Points inside the box. lon_min/lon_max may be 0-360 (e.g. 157..220,
-    across the dateline) or -180-180; the points' longitudes may be either."""
-    lo, hi = lon_min % 360.0, lon_max % 360.0
-    x = np.asarray(lon, dtype=float) % 360.0
-    if np.isclose(lon_max - lon_min, 360.0) or lon_max - lon_min > 360.0:
-        in_lon = np.ones_like(x, dtype=bool)
-    elif lo <= hi:
-        in_lon = (x >= lo) & (x <= hi)
-    else:                                   # box crosses 0 / 360
-        in_lon = (x >= lo) | (x <= hi)
-    return in_lon & (lat >= lat_min) & (lat <= lat_max)
-
-
-def _search_boxes(lon_min: float, lon_max: float, lat_min: float,
-                  lat_max: float) -> List[Tuple[float, float, float, float]]:
-    """(west, south, east, north) boxes in -180..180 for the CMR search; a box
-    crossing the dateline is split in two."""
-    def wrap(v):
-        return ((v + 180.0) % 360.0) - 180.0
-    if lon_max - lon_min >= 360.0:
-        return [(-180.0, lat_min, 180.0, lat_max)]
-    west, east = wrap(lon_min), wrap(lon_max)
-    if east == -180.0 and lon_max > lon_min:
-        east = 180.0
-    if west <= east:
-        return [(west, lat_min, east, lat_max)]
-    return [(west, lat_min, 180.0, lat_max), (-180.0, lat_min, east, lat_max)]
+from ocstrack.utils import in_lon_lat_box as _in_box          # noqa: E402
+from ocstrack.utils import lon_search_boxes as _search_boxes    # noqa: E402
 
 
 # ---------------------------------------------------------------------------
