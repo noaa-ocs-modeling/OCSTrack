@@ -90,6 +90,20 @@ class TestBox:
         assert _latest_revisions(names) == [names[1], names[2]]
 
 
+def test_skip_aws_region_check(monkeypatch):
+    import types
+    from ocstrack.Observation.get_icesat2 import _skip_aws_region_check
+
+    class Store:
+        def _running_in_us_west_2(self):
+            raise AssertionError("the AWS probe must not run")
+
+    fake = types.SimpleNamespace(store=types.SimpleNamespace(Store=Store))
+    monkeypatch.delenv('OCSTRACK_EARTHACCESS_AWS_CHECK', raising=False)
+    _skip_aws_region_check(fake)
+    assert Store()._running_in_us_west_2() is False
+
+
 class TestBinning:
     def test_bins_and_values(self, atl10_file):
         ds = bin_atl10_granule(atl10_file, 157, 220, 48, 77, bin_m=1000.0,

@@ -264,6 +264,22 @@ def bin_atl10_granule(path: str, lon_min: float, lon_max: float,
 # Download loop
 # ---------------------------------------------------------------------------
 
+def _skip_aws_region_check(earthaccess) -> None:
+    """Do not let earthaccess probe the AWS instance-metadata address.
+
+    earthaccess.login() checks whether it runs inside AWS us-west-2 by
+    connecting to 169.254.169.254. On HPC systems whose firewall silently
+    drops that connection (e.g. NOAA Gaea) the probe never returns and the
+    login hangs. Outside AWS the answer is always "no", so the check is
+    replaced by False; set OCSTRACK_EARTHACCESS_AWS_CHECK=1 to keep it (when
+    running inside AWS, for direct S3 access)."""
+    if os.environ.get('OCSTRACK_EARTHACCESS_AWS_CHECK'):
+        return
+    store = getattr(getattr(earthaccess, 'store', None), 'Store', None)
+    if store is not None and hasattr(store, '_running_in_us_west_2'):
+        store._running_in_us_west_2 = lambda self: False
+
+
 def _granule_name(g) -> str:
     try:
         return g['umm']['GranuleUR']
@@ -352,6 +368,8 @@ def get_icesat2(start_date: str, end_date: str, output_dir: str,
         raise ImportError("get_icesat2 needs earthaccess: "
                           "pip install \"ocstrack[icesat2]\"") from exc
 
+    print("ICESat-2 ATL10: logging in to NASA Earthdata ...", flush=True)
+    _skip_aws_region_check(earthaccess)
     auth = earthaccess.login()
     if not getattr(auth, 'authenticated', False):
         raise RuntimeError("Earthdata Login failed: put the credentials in "
@@ -368,6 +386,8 @@ def get_icesat2(start_date: str, end_date: str, output_dir: str,
     end_incl = str(np.datetime64(end_date) + np.timedelta64(1, 'D'))
     found = {}
     for box in _search_boxes(lon_min, lon_max, lat_min, lat_max):
+        print(f"ICESat-2 ATL10: searching {start_date} to {end_date} in "
+              f"(W, S, E, N) = {box} ...", flush=True)
         for g in earthaccess.search_data(short_name='ATL10', version=version,
                                          temporal=(start_date, end_incl),
                                          bounding_box=box):
@@ -381,7 +401,7 @@ def get_icesat2(start_date: str, end_date: str, output_dir: str,
     _logger.info("ATL10: %d granule(s) over the box, %s to %s.",
                  len(names), start_date, end_date)
     print(f"ICESat-2 ATL10 v{version}: {len(names)} granule(s) over the box, "
-          f"{start_date} to {end_date}")
+          f"{start_date} to {end_date}", flush=True)
 
     for i, name in enumerate(names, 1):
         stem = os.path.splitext(name)[0]
@@ -390,6 +410,7 @@ def get_icesat2(start_date: str, end_date: str, output_dir: str,
         if os.path.exists(out_nc) or os.path.exists(empty):
             continue
         tmp = tempfile.mkdtemp(prefix='atl10_', dir=output_dir)
+        print(f"  [{i}/{len(names)}] {name}: downloading ...", flush=True)
         try:
             paths = earthaccess.download([found[name]], tmp)
             h5 = next((p for p in map(str, paths) if p.endswith('.h5')), None)
@@ -403,11 +424,13 @@ def get_icesat2(start_date: str, end_date: str, output_dir: str,
                                    min_segments=min_segments)
             if ds is None:
                 open(empty, 'w').close()
-                print(f"  [{i}/{len(names)}] {name}: no valid freeboard in the box")
+                print(f"  [{i}/{len(names)}] {name}: no valid freeboard in the box",
+                      flush=True)
             else:
                 ds.to_netcdf(out_nc + '.tmp')
                 os.replace(out_nc + '.tmp', out_nc)
-                print(f"  [{i}/{len(names)}] {name}: {ds.sizes['time']} bins")
+                print(f"  [{i}/{len(names)}] {name}: {ds.sizes['time']} bins",
+                      flush=True)
             if keep_granules:
                 shutil.move(h5, os.path.join(gran_dir, os.path.basename(h5)))
         finally:
