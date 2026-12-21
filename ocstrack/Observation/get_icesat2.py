@@ -99,6 +99,29 @@ def _valid(a: Optional[np.ndarray]) -> Optional[np.ndarray]:
     return a
 
 
+def _concentration(hts) -> Optional[np.ndarray]:
+    """Sea-ice concentration (0-1) of each segment from the heights group:
+    AMSR2 where it has a value, else SSMI.
+
+    In real ATL10 v007 files ice_conc_amsr2 can be 0 for every segment (AMSR2
+    not used; 0, not the fill value) and ice_conc_ssmi is in percent although
+    its units attribute says '1'. ATL10 only holds ice above 50 %
+    concentration, so a 0 is treated as missing and values above 1 as
+    percent."""
+    def clean(name):
+        a = _valid(_read(hts, name)) if name in hts else None
+        if a is None:
+            return None
+        a = np.where(a > 1.0001, a / 100.0, a)
+        return np.where(a > 0, a, np.nan)
+    amsr2, ssmi = clean('ice_conc_amsr2'), clean('ice_conc_ssmi')
+    if amsr2 is None:
+        return ssmi
+    if ssmi is None:
+        return amsr2
+    return np.where(np.isfinite(amsr2), amsr2, ssmi)
+
+
 def bin_atl10_granule(path: str, lon_min: float, lon_max: float,
                       lat_min: float, lat_max: float,
                       bin_m: float = 5000.0, max_quality: int = 3,
@@ -152,8 +175,7 @@ def bin_atl10_granule(path: str, lon_min: float, lon_max: float,
             hts = fs['heights'] if 'heights' in fs else {}
             seg_len = _valid(_read(hts, 'height_segment_length_seg')) \
                 if 'height_segment_length_seg' in hts else None
-            conc = _valid(_read(hts, 'ice_conc_amsr2')) \
-                if 'ice_conc_amsr2' in hts else None
+            conc = _concentration(hts)
 
             keep = (np.isfinite(fb) & (q >= 1) & (q <= max_quality)
                     & _in_box(lon, lat, lon_min, lon_max, lat_min, lat_max))
@@ -162,9 +184,16 @@ def bin_atl10_granule(path: str, lon_min: float, lon_max: float,
             w = seg_len[keep] if seg_len is not None else np.ones(keep.sum())
             w = np.where(np.isfinite(w) & (w > 0), w, 1.0)
             fbk = fb[keep]
-            bins, inv = np.unique(np.floor(dist[keep] / bin_m).astype(np.int64),
+            dk = dist[keep]
+            bins, inv = np.unique(np.floor(dk / bin_m).astype(np.int64),
                                   return_inverse=True)
             nb = bins.size
+            # along-track extent of each bin (first to last segment); the
+            # segment lengths overlap, so their sum is not a distance
+            d_max = np.full(nb, -np.inf)
+            d_min = np.full(nb, np.inf)
+            np.maximum.at(d_max, inv, dk)
+            np.minimum.at(d_min, inv, dk)
 
             def wmean(v, weights=w):
                 """weighted mean per bin, ignoring NaN"""
@@ -194,7 +223,7 @@ def bin_atl10_granule(path: str, lon_min: float, lon_max: float,
                 'ice_conc': wmean(conc[keep]) if conc is not None
                 else np.full(nb, np.nan),
                 'n_segments': n,
-                'bin_length': np.bincount(inv, weights=w, minlength=nb),
+                'bin_extent': d_max - d_min,
                 'beam': np.full(nb, ib, dtype=np.int8),
                 'strong_beam': np.full(nb, is_strong, dtype=np.int8),
             }
@@ -216,9 +245,10 @@ def bin_atl10_granule(path: str, lon_min: float, lon_max: float,
     ds['freeboard_std'].attrs = {'long_name': 'standard deviation of the '
                                  'segment freeboards in the bin', 'units': 'm'}
     ds['freeboard_unc'].attrs = {'long_name': 'mean ATL10 beam_fb_unc', 'units': 'm'}
-    ds['ice_conc'].attrs = {'long_name': 'mean ATL10 AMSR2 sea ice concentration'}
-    ds['bin_length'].attrs = {'long_name': 'summed length of the bin\'s '
-                              'segments', 'units': 'm'}
+    ds['ice_conc'].attrs = {'long_name': 'mean ATL10 sea ice concentration '
+                            '(AMSR2 where available, else SSMI)', 'units': '1'}
+    ds['bin_extent'].attrs = {'long_name': 'along-track distance from the '
+                              'bin\'s first to its last segment', 'units': 'm'}
     ds['beam'].attrs = {'long_name': 'beam index',
                         'flag_meanings': ' '.join(BEAMS),
                         'flag_values': np.arange(6, dtype=np.int8)}
