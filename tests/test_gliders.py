@@ -226,3 +226,11 @@ def test_node_subset_loads_only_those_nodes(schism_3d_run):
                    np.datetime64('2025-02-09'), np.datetime64('2025-02-11'))
     d = model.load_3d_file_pair(model.files[0], node_subset=np.array([2, 5, 9]))
     assert d.sizes['node'] == 3
+
+
+def test_read_node_subset_blocks_keep_order():
+    from ocstrack.Model.model import _read_node_subset
+    ds = xr.Dataset({"v": (("time", "node"), np.arange(2 * 50).reshape(2, 50).astype(float))})
+    nodes = np.array([47, 3, 4, 30, 3])           # unsorted, repeated, two runs
+    out = _read_node_subset(ds, "node", nodes, max_gap=5)
+    np.testing.assert_array_equal(out["v"].values, ds["v"].values[:, nodes])
