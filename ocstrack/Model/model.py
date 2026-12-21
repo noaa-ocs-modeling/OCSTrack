@@ -8,6 +8,8 @@ from typing import List, Optional, Tuple, Union
 import numpy as np
 import xarray as xr
 
+from ocstrack.Model.seaice import freeboard_from_dataset
+
 
 _logger = logging.getLogger(__name__)
 
@@ -97,6 +99,12 @@ def _check_time_overlap(times: np.ndarray,
         )
         return False
     return bool(times[-1] >= start_date and times[0] <= end_date)
+
+
+# SCHISM ice output (out2d_*.nc; iof_mice / iof_ice): tracer 1 = ice volume
+# per unit area [m], 2 = concentration, 3 = snow volume per unit area [m].
+SCHISM_ICE_VARS = {'vice': 'iceTracer_1', 'aice': 'iceTracer_2',
+                   'vsno': 'iceTracer_3'}
 
 
 class SCHISM:
@@ -245,9 +253,20 @@ class SCHISM:
         Notes
         -----
         For 3D variables, this method extracts the surface layer (last index of vertical layers).
+
+        ``var = 'freeboard'`` is derived: the total freeboard of the ice
+        floes (see ocstrack.Model.seaice) from SCHISM's ice tracers in the
+        out2d files: iceTracer_1 (ice volume per area), iceTracer_2
+        (concentration) and iceTracer_3 (snow volume per area), with the
+        Icepack densities of the multi-class ice module. model_dict may
+        override them ('ice_vars', 'rho_ice', 'rho_snow', 'rho_water',
+        'min_conc').
         """
         _logger.info("Opening model file: %s", path)
         with xr.open_dataset(path) as ds:
+            if self.model_dict['var'] == 'freeboard':
+                return freeboard_from_dataset(
+                    ds, SCHISM_ICE_VARS, self.model_dict).load()
             var = ds[self.model_dict['var']]
 
             # Check for the new '3D_Surface' type
@@ -1720,4 +1739,223 @@ class UFS_SCHISM:
         else:
             self._time = np.array([])
 
+        return self._time
+
+
+# CICE history variables (cell means): ice volume per area, snow volume per
+# area, concentration.
+CICE_ICE_VARS = {'vice': 'hi', 'vsno': 'hs', 'aice': 'aice'}
+
+
+def _decode_time_any_calendar(var: xr.DataArray) -> np.ndarray:
+    """datetime64[ns] values of a CF time variable, whatever its calendar
+    (CICE writes e.g. 'days since 0001-01-01' with a noleap calendar, which
+    xarray can only decode to cftime objects)."""
+    import cftime
+    vals = np.asarray(var.values, dtype=float)
+    units = var.attrs.get('units')
+    calendar = var.attrs.get('calendar', 'standard')
+    dates = cftime.num2date(vals.ravel(), units, calendar,
+                            only_use_cftime_datetimes=True)
+    out = np.array([np.datetime64(d.strftime('%Y-%m-%dT%H:%M:%S'), 'ns')
+                    for d in dates])
+    return out.reshape(vals.shape)
+
+
+class CICE:
+    """
+    CICE6 history output interface (e.g. UFS SCHISM+CICE).
+
+    Reads the history files written by CICE (``history/iceh.YYYY-MM-DD.nc``
+    for daily means, one record each). The structured CICE grid (TLON/TLAT,
+    nj x ni) is flattened to a list of ocean cells, which the collocation
+    engine treats like the nodes of an unstructured mesh.
+
+    Expected layout::
+
+        RunDir/
+        └── history/
+            ├── iceh.2024-12-01.nc
+            └── ...
+
+    Parameters
+    ----------
+    rundir : str
+        Run directory.
+    model_dict : dict
+        'var': a history variable (e.g. 'aice', 'hi') or 'freeboard'
+        (derived from hi, hs and aice, see ocstrack.Model.seaice);
+        'var_type': '2D'. Optional: 'startswith' (file prefix, default
+        'iceh.'), 'ice_vars', 'rho_ice', 'rho_snow', 'rho_water', 'min_conc'.
+    start_date, end_date : np.datetime64
+        Files overlapping this period are used.
+    history_subdir : str
+        Folder of the history files under rundir (default 'history').
+    grid_file : str, optional
+        CICE grid file with tlon/tlat (in radians or degrees), used when the
+        history files have no TLON/TLAT.
+
+    Notes
+    -----
+    The time of an averaged record is the middle of its averaging interval
+    (time_bounds), not CICE's time stamp at the interval's end, so a daily
+    mean is matched to observations of that day.
+    """
+
+    def __init__(self, rundir: str, model_dict: dict,
+                 start_date: np.datetime64, end_date: np.datetime64,
+                 history_subdir: str = 'history',
+                 grid_file: Optional[str] = None) -> None:
+        self.rundir = rundir
+        self.model_dict = model_dict
+        self.start_date = np.datetime64(start_date)
+        self.end_date = np.datetime64(end_date)
+        self.output_dir = os.path.join(rundir, history_subdir)
+        self.grid_file = grid_file
+        self._time = None
+
+        self._validate_model_dict()
+        self._file_times = {}
+        self._files = self._select_model_files()
+        self._load_grid()
+
+    def _validate_model_dict(self) -> None:
+        if 'var' not in self.model_dict:
+            raise ValueError("Missing keys in model_dict: ['var']")
+        var_type = self.model_dict.setdefault('var_type', '2D')
+        if var_type != '2D':
+            raise ValueError(f"CICE supports var_type '2D' only, got '{var_type}'")
+
+    def _record_times(self, ds: xr.Dataset) -> np.ndarray:
+        """Times of the file's records: middle of time_bounds when present."""
+        bname = ds['time'].attrs.get('bounds', 'time_bounds')
+        if bname in ds:
+            b = _decode_time_any_calendar(ds[bname].assign_attrs(
+                units=ds[bname].attrs.get('units', ds['time'].attrs.get('units')),
+                calendar=ds[bname].attrs.get('calendar',
+                                             ds['time'].attrs.get('calendar', 'standard'))))
+            b = b.reshape(-1, 2)
+            return b[:, 0] + (b[:, 1] - b[:, 0]) / 2
+        return _decode_time_any_calendar(ds['time']).ravel()
+
+    def _select_model_files(self) -> List[str]:
+        if not os.path.isdir(self.output_dir):
+            _logger.warning("History directory %s does not exist.", self.output_dir)
+            return []
+        prefix = self.model_dict.get('startswith', 'iceh.')
+        names = sorted((f for f in os.listdir(self.output_dir)
+                        if f.startswith(prefix) and f.endswith('.nc')),
+                       key=natural_sort_key)
+        selected = []
+        for fname in names:
+            fpath = os.path.join(self.output_dir, fname)
+            try:
+                with xr.open_dataset(fpath, decode_times=False) as ds:
+                    if 'time' not in ds.variables:
+                        continue
+                    times = self._record_times(ds)
+            except (OSError, KeyError, ValueError) as exc:
+                _logger.warning("Error reading %s: %s", fpath, exc)
+                continue
+            if _check_time_overlap(times, self.start_date, self.end_date, fpath):
+                self._file_times[fpath] = times
+                selected.append(fpath)
+        if not selected:
+            _logger.warning("No %s*.nc files in %s within %s - %s.", prefix,
+                            self.output_dir, self.start_date, self.end_date)
+        return selected
+
+    def _load_grid(self) -> None:
+        """Cell centres and the ocean cells (flat indices) of the grid."""
+        self._ocean = np.array([], dtype=int)
+        self._mesh_x = self._mesh_y = self._mesh_depth = np.array([])
+        if not self._files:
+            return
+        with xr.open_dataset(self._files[0], decode_times=False) as ds:
+            if 'TLON' in ds and 'TLAT' in ds:
+                lon = np.asarray(ds['TLON'].values, dtype=float)
+                lat = np.asarray(ds['TLAT'].values, dtype=float)
+            elif self.grid_file:
+                with xr.open_dataset(self.grid_file, decode_times=False) as g:
+                    lon = np.asarray(g['tlon'].values, dtype=float)
+                    lat = np.asarray(g['tlat'].values, dtype=float)
+                    if 'rad' in str(g['tlon'].attrs.get('units', '')).lower() \
+                            or np.nanmax(np.abs(lat)) <= np.pi / 2 + 1e-6:
+                        lon, lat = np.rad2deg(lon), np.rad2deg(lat)
+            else:
+                raise ValueError(f"{self._files[0]} has no TLON/TLAT; pass "
+                                 f"grid_file (the CICE grid with tlon/tlat).")
+            if 'tmask' in ds:
+                ocean = np.asarray(ds['tmask'].values, dtype=float).ravel() > 0.5
+            else:
+                # land cells hold the fill value in every field
+                ref = 'aice' if 'aice' in ds else next(
+                    v for v in ds.data_vars if ds[v].ndim >= 2)
+                a = np.asarray(ds[ref].values, dtype=float)
+                a = a.reshape(-1, a.shape[-2] * a.shape[-1])[0]
+                ocean = np.isfinite(a) & (np.abs(a) < 1e20)
+        self._grid_shape = lon.shape
+        lon, lat = lon.ravel(), lat.ravel()
+        ocean &= np.isfinite(lon) & np.isfinite(lat)
+        self._ocean = np.flatnonzero(ocean)
+        self._mesh_x = lon[self._ocean]
+        self._mesh_y = lat[self._ocean]
+        # CICE has no bathymetry; NaN keeps the output's model_dpt honest
+        self._mesh_depth = np.full(self._ocean.size, np.nan)
+        _logger.info("CICE grid %s: %d ocean cells.", self._grid_shape,
+                     self._ocean.size)
+
+    def load_variable(self, path: str) -> xr.DataArray:
+        """The model variable of one history file as (time, node), node =
+        ocean cell, fill values as NaN, time = middle of each record's
+        averaging interval."""
+        var = self.model_dict['var']
+        with xr.open_dataset(path, decode_times=False) as ds:
+            times = self._file_times.get(path)
+            if times is None:
+                times = self._record_times(ds)
+            names = ({**CICE_ICE_VARS, **self.model_dict.get('ice_vars', {})}
+                     if var == 'freeboard' else {'var': var})
+            fields = {}
+            for key, name in names.items():
+                if name not in ds:
+                    raise KeyError(f"Variable '{name}' not found in {path}. "
+                                   f"Available: {list(ds.data_vars)}")
+                a = np.asarray(ds[name].values, dtype=float)
+                a = a.reshape(-1, a.shape[-2] * a.shape[-1])[:, self._ocean]
+                a[~np.isfinite(a) | (np.abs(a) > 1e20)] = np.nan
+                fields[key] = xr.DataArray(a, dims=('time', 'node'),
+                                           coords={'time': times}, name=name)
+        if var == 'freeboard':
+            return freeboard_from_dataset(
+                xr.Dataset(fields), {k: k for k in CICE_ICE_VARS},
+                {k: v for k, v in self.model_dict.items() if k != 'ice_vars'})
+        return fields['var'].rename(var)
+
+    @property
+    def mesh_x(self) -> np.ndarray:
+        """Longitudes of the ocean cells (degrees)."""
+        return self._mesh_x
+
+    @property
+    def mesh_y(self) -> np.ndarray:
+        """Latitudes of the ocean cells (degrees)."""
+        return self._mesh_y
+
+    @property
+    def mesh_depth(self) -> np.ndarray:
+        """NaN: CICE has no bathymetry."""
+        return self._mesh_depth
+
+    @property
+    def files(self) -> List[str]:
+        """Selected history files."""
+        return self._files
+
+    @property
+    def time(self) -> np.ndarray:
+        """Sorted record times of all selected files."""
+        if self._time is None:
+            t = [self._file_times[f] for f in self._files if f in self._file_times]
+            self._time = np.sort(np.concatenate(t)) if t else np.array([])
         return self._time

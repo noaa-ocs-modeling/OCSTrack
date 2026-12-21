@@ -8,6 +8,7 @@ from tqdm import tqdm
 
 from ocstrack.Observation.satellite import SatelliteData
 from ocstrack.Observation.argofloat import ArgoData
+from ocstrack.Observation.icesat2 import IceSat2Data
 from ocstrack.Collocation.temporal import temporal_nearest, temporal_interpolated
 from ocstrack.Collocation.spatial import GeocentricSpatialLocator, inverse_distance_weights
 from ocstrack.Collocation.output import make_collocated_nc_2d, make_collocated_nc_3d
@@ -23,9 +24,39 @@ _logger = logging.getLogger(__name__)
 
 # Mapping from model variable names to their corresponding observation
 # variable names. Used to align model output with satellite/Argo fields.
-MODEL_TO_OBS_VAR = {'sigWaveHeight': 'swh'}
+MODEL_TO_OBS_VAR = {'sigWaveHeight': 'swh', 'freeboard': 'freeboard'}
 # Default observation variable when a model variable is not in the map above.
 DEFAULT_OBS_VAR = 'swh'
+
+# Observation types collocated as 2D surface tracks.
+_SURFACE_OBS = (SatelliteData, IceSat2Data)
+
+
+def _nan_weighted_mean(values: np.ndarray, weights: np.ndarray) -> np.ndarray:
+    """Row-wise weighted mean of (N, k) values that skips NaN values (and
+    NaN weights) and renormalises the remaining weights; NaN for a row with
+    no valid value."""
+    values = np.asarray(values, dtype=float)
+    weights = np.asarray(weights, dtype=float)
+    valid = ~np.isnan(values) & ~np.isnan(weights)
+    w = np.where(valid, weights, 0.0)
+    total = w.sum(axis=1)
+    with np.errstate(invalid='ignore', divide='ignore'):
+        out = (np.where(valid, values, 0.0) * w).sum(axis=1) / total
+    out[total == 0] = np.nan
+    return out
+
+
+def _nan_row_mean(values: np.ndarray) -> np.ndarray:
+    """Row-wise mean of (N, k) values ignoring NaN; NaN for all-NaN rows
+    (without numpy's 'mean of empty slice' warning)."""
+    values = np.asarray(values, dtype=float)
+    valid = ~np.isnan(values)
+    n = valid.sum(axis=1)
+    out = np.full(values.shape[0], np.nan)
+    ok = n > 0
+    out[ok] = np.where(valid, values, 0.0)[ok].sum(axis=1) / n[ok]
+    return out
 
 # Mapping from raw model variable names (which may differ between model
 # I/O formats) to canonical semantic names used in collocation output.
@@ -69,7 +100,7 @@ class Collocate:
     """
     def __init__(self,
                  model_run: object,
-                 observation: Union[SatelliteData, ArgoData],
+                 observation: Union[SatelliteData, IceSat2Data, ArgoData],
                  dist_coast: Optional[xr.Dataset] = None,
                  n_nearest: Optional[int] = 4,
                  search_radius: Optional[float] = None,
@@ -83,8 +114,9 @@ class Collocate:
         ----------
         model_run : object
             Initialized Model object containing grid and file info.
-        observation : Union[SatelliteData, ArgoData]
-            Initialized Observation object (e.g., SatelliteData or ArgoData).
+        observation : Union[SatelliteData, IceSat2Data, ArgoData]
+            Initialized Observation object (SatelliteData or IceSat2Data for
+            surface tracks, ArgoData for profiles).
         dist_coast : xarray.Dataset, optional
             Optional dataset containing distance-to-coast info.
         n_nearest : int, optional 
@@ -113,12 +145,13 @@ class Collocate:
         self.weight_power = weight_power
         self.temporal_interp = temporal_interp
 
-        if isinstance(self.obs, SatelliteData):
+        if isinstance(self.obs, _SURFACE_OBS):
             self.obs_time_coord = 'time'
         elif isinstance(self.obs, ArgoData):
             self.obs_time_coord = 'JULD'
         else:
-            raise TypeError("Observation type must be SatelliteData or ArgoData")
+            raise TypeError("Observation type must be SatelliteData, "
+                            "IceSat2Data or ArgoData")
 
         # Store the collocation type based on the model dict
         self.collocation_type = self.model.model_dict.get('var_type', '2D')
@@ -198,6 +231,15 @@ class Collocate:
         else:
             self.time_buffer = time_buffer
 
+    def _obs_var_name(self, model_var_name: str) -> str:
+        """Observation variable compared with model_var_name: the
+        observation's own primary variable (e.g. IceSat2Data: 'freeboard'),
+        else MODEL_TO_OBS_VAR, else DEFAULT_OBS_VAR ('swh')."""
+        own = getattr(self.obs, 'obs_var', None)
+        if isinstance(own, str) and own:
+            return own
+        return MODEL_TO_OBS_VAR.get(model_var_name, DEFAULT_OBS_VAR)
+
     def run(self, output_path: Optional[str] = None) -> xr.Dataset:
         """
         Run the full model–observation collocation process.
@@ -224,9 +266,9 @@ class Collocate:
             If the 'var_type' is not recognized.
         """
         if self.collocation_type in ['2D', '3D_Surface']:
-            if not isinstance(self.obs, SatelliteData):
-                raise TypeError("2D/3D_Surface collocation requires "
-                                 "SatelliteData observation type.")
+            if not isinstance(self.obs, _SURFACE_OBS):
+                raise TypeError("2D/3D_Surface collocation requires a "
+                                "SatelliteData or IceSat2Data observation.")
             _logger.info("Starting 2D/Surface collocation...")
             return self._run_surface_collocation(output_path)
 
@@ -263,8 +305,7 @@ class Collocate:
         """
         # Make variable names generic
         model_var_name = self.model.model_dict['var']
-        # Map model var to obs var (assuming SatelliteData)
-        obs_var_name = MODEL_TO_OBS_VAR.get(model_var_name, DEFAULT_OBS_VAR)
+        obs_var_name = self._obs_var_name(model_var_name)
 
         # Generic results dictionary
         results = {k: [] for k in [
@@ -275,7 +316,7 @@ class Collocate:
         ]}
 
         # Remove keys for optional obs variables if not present
-        if 'swh' not in self.obs.ds:
+        if obs_var_name not in self.obs.ds:
             results.pop(f"obs_{obs_var_name}", None)
         if 'sla' not in self.obs.ds:
             results.pop("obs_sla", None)
@@ -284,7 +325,7 @@ class Collocate:
 
         # Detect any extra 1D observation variables (e.g. CCI-specific fields)
         # and carry them through to the output automatically
-        core_obs_vars = {'time', 'lat', 'lon', 'swh', 'sla', 'source'}
+        core_obs_vars = {'time', 'lat', 'lon', obs_var_name, 'sla', 'source'}
         extra_obs_vars = [
             v for v in self.obs.ds.data_vars
             if v not in core_obs_vars
@@ -771,7 +812,7 @@ class Collocate:
         """
 
         model_var_name = self.model.model_dict['var']
-        obs_var_name = MODEL_TO_OBS_VAR.get(model_var_name, DEFAULT_OBS_VAR)
+        obs_var_name = self._obs_var_name(model_var_name)
 
         lons = obs_sub["lon"].values
         lats = obs_sub["lat"].values
@@ -844,8 +885,13 @@ class Collocate:
                         if len(d) > 0 else np.array([np.nan])
                         for d in split_dists]
 
-        weighted_vals = [np.nansum(v * w) if len(v) > 0 else np.nan
+        # NaN-aware: a dry/missing node is left out and the other weights
+        # renormalised (a plain nansum would bias the value low).
+        weighted_vals = [_nan_weighted_mean(v[None, :], w[None, :])[0]
+                         if len(v) > 0 else np.nan
                          for v, w in zip(split_vals, weights_list)]
+        raw_means = [_nan_row_mean(v[None, :])[0] if len(v) > 0 else np.nan
+                     for v in split_vals]
 
         return {
             "model_var": pad(split_vals),
@@ -853,10 +899,7 @@ class Collocate:
             "dist_deltas": pad(split_dists),
             "node_idx": pad([a.astype(float) for a in split_nodes]),
             "model_var_weighted": np.array(weighted_vals),
-            "bias_raw": np.array([
-                np.nanmean(v) - s if len(v) > 0 else np.nan
-                for v, s in zip(split_vals, obs_sub[obs_var_name].values)
-            ]),
+            "bias_raw": np.array(raw_means) - obs_sub[obs_var_name].values,
             "bias_weighted": np.array(weighted_vals) - obs_sub[obs_var_name].values,
         }
 
@@ -880,7 +923,7 @@ class Collocate:
         """
 
         model_var_name = self.model.model_dict['var']
-        obs_var_name = MODEL_TO_OBS_VAR.get(model_var_name, DEFAULT_OBS_VAR)
+        obs_var_name = self._obs_var_name(model_var_name)
 
         lons = obs_sub["lon"].values
         lats = obs_sub["lat"].values
@@ -892,7 +935,9 @@ class Collocate:
 
         m_vals, m_dpts = self._extract_model_values(m_var, time_args, nodes)
         weights = inverse_distance_weights(dists, self.weight_power)
-        weighted = (m_vals * weights).sum(axis=1)
+        # NaN-aware: a dry/missing node is left out and the other weights
+        # renormalised, instead of making the whole value NaN.
+        weighted = _nan_weighted_mean(m_vals, weights)
 
         return {
             "model_var": m_vals,
@@ -900,7 +945,7 @@ class Collocate:
             "dist_deltas": dists,
             "node_idx": nodes,
             "model_var_weighted": weighted,
-            "bias_raw": m_vals.mean(axis=1) - obs_sub[obs_var_name].values,
+            "bias_raw": _nan_row_mean(m_vals) - obs_sub[obs_var_name].values,
             "bias_weighted": weighted - obs_sub[obs_var_name].values,
         }
 
@@ -930,10 +975,6 @@ class Collocate:
         Tuple[np.ndarray, np.ndarray]
             Extracted model values and node depths
         """
-        model_data = m_var.values
-        depths = self.model.mesh_depth
-        values, dpts = [], []
-
         node_dim = None
         for dim in m_var.dims:
             if dim != 'time':
@@ -942,44 +983,31 @@ class Collocate:
         if node_dim is None:
             raise ValueError("Could not find a spatial node dimension in model variable.")
 
-        # Logic for radius search (nodes is 1D)
-        if self.search_radius is not None:
-            if isinstance(times_or_inds, tuple):
-                ib, ia, wts = times_or_inds
-                for i, nd in enumerate(nodes):
-                    v0 = model_data[ib[i], nd]
-                    v1 = model_data[ia[i], nd]
-                    values.append(v0 * (1 - wts[i]) + v1 * wts[i])
-                    dpts.append(depths[nd])
-            else:
-                t_idx = times_or_inds
-                for i, nd in enumerate(nodes):
-                    values.append(model_data[t_idx[i], nd])
-                    dpts.append(depths[nd])
-
-        # Logic for k-nearest (nodes is 2D)
-        else:
-            if isinstance(times_or_inds, tuple):
-                ib, ia, wts = times_or_inds
-                for i, ib_i in enumerate(ib):
-                    nd = nodes[i]
-                    v0 = model_data[ib_i, nd]
-                    v1 = model_data[ia[i], nd]
-                    values.append(v0 * (1 - wts[i]) + v1 * wts[i])
-                    dpts.append(depths[nd])
-            else:
-                t_idx = times_or_inds
-                for i, t_idx_i in enumerate(t_idx):
-                    nd = nodes[i]
-                    t = m_var["time"].values[t_idx_i]
-                    values.append(m_var.sel(time=t, **{node_dim: nd}).values)
-                    dpts.append(depths[nd])
-
-        if not values:
+        # (time, node) array, indexed with numpy: one fancy-indexing call
+        # instead of an xarray .sel per observation.
+        model_data = np.asarray(m_var.transpose('time', node_dim).values)
+        depths = np.asarray(self.model.mesh_depth)
+        nodes = np.asarray(nodes)
+        if nodes.size == 0:
             k = nodes.shape[1] if nodes.ndim == 2 else 0
             return np.empty((0, k)), np.empty((0, k))
+        nodes = nodes.astype(int)
 
-        return np.array(values), np.array(dpts)
+        def per_obs(idx):
+            # time index per observation, broadcast over its k nodes
+            idx = np.asarray(idx, dtype=int)
+            return idx[:, None] if nodes.ndim == 2 else idx
+
+        if isinstance(times_or_inds, tuple):
+            ib, ia, wts = times_or_inds
+            w = np.asarray(wts, dtype=float)
+            w = w[:, None] if nodes.ndim == 2 else w
+            values = (model_data[per_obs(ib), nodes] * (1 - w)
+                      + model_data[per_obs(ia), nodes] * w)
+        else:
+            values = model_data[per_obs(times_or_inds), nodes]
+
+        return np.asarray(values, dtype=float), depths[nodes]
 
     def _coast_distance(self,
                         lats: np.ndarray,

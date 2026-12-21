@@ -16,6 +16,12 @@ The `SatelliteData` class handles files from both supported satellite data sourc
 
 ::: ocstrack.Observation.satellite.SatelliteData
 
+### ICESat-2 Sea-Ice Freeboard
+
+The `IceSat2Data` class reads the binned ATL10 freeboard files written by `get_icesat2` (one row per along-track bin). Its `obs_var` is `freeboard`, which the collocation engine compares with a model's `freeboard`.
+
+::: ocstrack.Observation.icesat2.IceSat2Data
+
 ---
 
 ## Data Acquisition
@@ -73,6 +79,17 @@ Along-track per-pass files from the ESA Climate Change Initiative Sea State proj
 ::: ocstrack.Observation.get_sat_cci.concat_cci_data
 
 ---
+
+### ICESat-2 ATL10 Sea-Ice Freeboard (NSIDC)
+
+`get_icesat2` searches ATL10 (version 007) over a box and period, and streams the granules: each is downloaded, its valid segments inside the box are averaged in along-track bins (default 5 km per beam, weighted by segment length), the bins are written to a small file and the granule is deleted. It is resume-safe and finally merges the bins into one file for `IceSat2Data`.
+
+!!! note
+    Needs a free NASA Earthdata Login (in `~/.netrc` or `EARTHDATA_USERNAME` / `EARTHDATA_PASSWORD`) and `pip install "ocstrack[icesat2]"`. ATL10 only covers ice above 50 % concentration and at least 25 km from the coast.
+
+::: ocstrack.Observation.get_icesat2.get_icesat2
+
+::: ocstrack.Observation.get_icesat2.bin_atl10_granule
 
 ## Data URLs
 
