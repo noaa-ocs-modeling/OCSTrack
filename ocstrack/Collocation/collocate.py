@@ -518,20 +518,31 @@ class Collocate:
         }
 
         # Loop through model files
-        for f_main_path in tqdm(self.model.files, desc="Collocating 3D Profiles"):
-            try:
-                # Load just this one file's data (main var + zcor)
-                m_data = self.model.load_3d_file_pair(f_main_path)
-            except (OSError, KeyError, ValueError) as e:
-                _logger.warning(f"Skipping file {f_main_path} due to load error: {e}")
-                continue
+        import inspect
+        can_subset = 'node_subset' in inspect.signature(
+            self.model.load_3d_file_pair).parameters
 
-            if "time" in m_data:
-                m_times = m_data["time"].values
-            elif "ocean_time" in m_data:
-                m_times = m_data["ocean_time"].values
-            else:
-                raise ValueError("Could not find time variable in model data.")
+        for f_main_path in tqdm(self.model.files, desc="Collocating 3D Profiles"):
+            # Model classes that can load a subset of nodes (SCHISM,
+            # UFS_SCHISM): find the profiles of this file and their nodes
+            # from the file's times first, then load only those nodes. Others
+            # (ROMS): load the whole file as before.
+            m_data = None
+            m_times = self._file_times(f_main_path) if can_subset else None
+            if m_times is not None and m_times.size == 0:
+                continue
+            if m_times is None:
+                try:
+                    m_data = self.model.load_3d_file_pair(f_main_path)
+                except (OSError, KeyError, ValueError) as e:
+                    _logger.warning(f"Skipping file {f_main_path} due to load error: {e}")
+                    continue
+                if "time" in m_data:
+                    m_times = m_data["time"].values
+                elif "ocean_time" in m_data:
+                    m_times = m_data["ocean_time"].values
+                else:
+                    raise ValueError("Could not find time variable in model data.")
 
             # 1. Temporal Collocation (find Argo profiles for *this* file)
             if self.temporal_interp:
@@ -548,7 +559,8 @@ class Collocate:
                 time_args = idx
 
             if argo_sub[self.obs_time_coord].size == 0:
-                m_data.close()
+                if m_data is not None:
+                    m_data.close()
                 continue # No Argo profiles match this model file
 
             # 2. Spatial Collocation
@@ -560,11 +572,25 @@ class Collocate:
                 lons, lats, heights, k=self.n_nearest
             )
 
+            # Only the nodes of these profiles (indices into the loaded subset)
+            local = nodes
+            if m_data is None:
+                try:
+                    m_data, local = self._load_3d_nodes(f_main_path, nodes)
+                except (OSError, KeyError, ValueError) as e:
+                    _logger.warning(f"Skipping file {f_main_path} due to load error: {e}")
+                    continue
+                if m_data["time"].size != m_times.size:
+                    raise ValueError(
+                        f"{f_main_path}: {m_data['time'].size} loaded time records, "
+                        f"{m_times.size} expected; the model class slices time "
+                        f"differently from Collocate._file_times.")
+
             # 3. Vertical Collocation
             v_data = self._extract_model_profiles_3d(
                 argo_sub=argo_sub,
                 time_args=time_args,
-                nodes=nodes,
+                nodes=local,
                 dists=dists,
                 model_var_name=main_var,
                 model_zcor_name=zcor_var,
