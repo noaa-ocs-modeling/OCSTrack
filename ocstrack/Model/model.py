@@ -67,6 +67,27 @@ def _parse_gr3_mesh(filepath: str) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
     return lons, lats, depths
 
 
+def _read_node_subset(ds: xr.Dataset, node_dim: str, nodes,
+                      max_gap: int = 2000) -> xr.Dataset:
+    """Load only the given nodes of a lazily opened dataset, in their order.
+
+    netCDF reads of scattered indices are very slow, so the sorted nodes are
+    grouped into runs whose gaps are at most max_gap, each run is read as
+    one contiguous block, and the nodes are picked from the blocks in
+    memory. Memory is bounded by the blocks, never the full mesh.
+    """
+    nodes = np.asarray(nodes, dtype=int)
+    order = np.unique(nodes)
+    cuts = np.flatnonzero(np.diff(order) > max_gap) + 1
+    parts = []
+    for run in np.split(order, cuts):
+        block = ds.isel({node_dim: slice(int(run[0]), int(run[-1]) + 1)}).load()
+        parts.append(block.isel({node_dim: run - run[0]}))
+    loaded = xr.concat(parts, dim=node_dim) if len(parts) > 1 else parts[0]
+    # back to the requested order (np.unique sorted them)
+    return loaded.isel({node_dim: np.searchsorted(order, nodes)})
+
+
 def _check_time_overlap(times: np.ndarray,
                         start_date: np.datetime64,
                         end_date: np.datetime64,
@@ -335,9 +356,9 @@ class SCHISM:
             time_slice = slice(self.start_date, self.end_date)
             ds_sliced = ds_merged.sel(time=time_slice)
             if node_subset is not None:
-                ds_sliced = ds_sliced.isel(node=np.asarray(node_subset, dtype=int))
-
-            ds_sliced.load()
+                ds_sliced = _read_node_subset(ds_sliced, 'node', node_subset)
+            else:
+                ds_sliced.load()
             ds_main.close()
             ds_zcor.close()
 
@@ -1656,9 +1677,9 @@ class UFS_SCHISM:
                 if node_subset is not None:
                     node_dim = ('nSCHISM_hgrid_node' if 'nSCHISM_hgrid_node'
                                 in ds_out.dims else 'node')
-                    ds_out = ds_out.isel({node_dim: np.asarray(node_subset,
-                                                               dtype=int)})
-                ds_out = ds_out.load()
+                    ds_out = _read_node_subset(ds_out, node_dim, node_subset)
+                else:
+                    ds_out = ds_out.load()
 
             # Mask fill values in both variables
             for v in (main_var, zcor_var):
